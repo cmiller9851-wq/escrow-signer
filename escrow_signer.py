@@ -1,98 +1,215 @@
 #!/usr/bin/env python3
+"""Escrow fund releaser — fail-closed.
+
+Safety defaults (2026-12-20 wire fix):
+- DRY_RUN defaults to TRUE; a broadcast requires DRY_RUN=false explicitly.
+- Mainnet (chain 1) broadcast additionally requires I_ACKNOWLEDGE_MAINNET=true.
+- The RPC-reported chain id must equal CHAIN_ID or nothing is sent.
+- Release amount is explicit: RELEASE_AMOUNT_WEI, or RELEASE_ALL_BALANCE=true.
+  The whole contract balance is never released implicitly.
+- `--check` validates configuration only: no key use, no network.
+- The private key is read from env at broadcast time only, never logged and
+  never carried in the config object.
+Owner/credit: Cory Miller, QuickPrompt Solutions.
 """
-Production-ready escrow fund releaser — mainnet guarded, dry-run, retries, Slack/Telegram alerts
-"""
-from web3 import Web3
-from eth_account import Account
+import argparse
 import os
+import re
 import sys
-import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
+from dataclasses import dataclass, field
 
-# ─── Config from env only ─────────────────────────────────────
-RPC_URL = os.getenv("RPC_URL")
-PRIVATE_KEY = os.getenv("PRIVATE_KEY")                   # no 0x prefix in env
-ESCROW_CONTRACT = os.getenv("ESCROW_CONTRACT")
-RECIPIENT = os.getenv("RECIPIENT")
-CHAIN_ID = int(os.getenv("CHAIN_ID", "1"))
-GAS_PRICE_GWEI = int(os.getenv("GAS_PRICE_GWEI", "7"))
-GAS_LIMIT = int(os.getenv("GAS_LIMIT", "200000"))
-DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
-I_ACKNOWLEDGE_MAINNET = os.getenv("I_ACKNOWLEDGE_MAINNET", "false").lower() == "true"
+ABI = [{"inputs": [{"name": "_recipient", "type": "address"},
+                   {"name": "_amount", "type": "uint256"}],
+        "name": "releaseFunds", "outputs": [],
+        "stateMutability": "nonpayable", "type": "function"}]
+_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+REQUIRED = ("RPC_URL", "PRIVATE_KEY", "ESCROW_CONTRACT", "RECIPIENT")
 
-SLACK_WEBHOOK = os.getenv("SLACK_WEBHOOK_URL")
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT = os.getenv("TELEGRAM_CHAT_ID")
 
-# Minimal ABI — only releaseFunds
-ABI = [{"inputs":[{"name":"_recipient","type":"address"},{"name":"_amount","type":"uint256"}],"name":"releaseFunds","outputs":[],"stateMutability":"nonpayable","type":"function"}]
+def _truthy(value, default=False):
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes")
 
-# ─── Inline Notifications (no separate files needed) ──────────
-def notify(msg: str):
-    if SLACK_WEBHOOK:
-        try: requests.post(SLACK_WEBHOOK, json={"text": msg}, timeout=10)
-        except: pass
-    if TELEGRAM_TOKEN and TELEGRAM_CHAT:
+
+@dataclass
+class Config:
+    rpc_url: str = ""
+    escrow_contract: str = ""
+    recipient: str = ""
+    chain_id: int = 1
+    gas_limit: int = 200000
+    gas_price_gwei: int = 7
+    dry_run: bool = True
+    acknowledge_mainnet: bool = False
+    release_amount_wei: int = None
+    release_all_balance: bool = False
+    missing: list = field(default_factory=list)
+    errors: list = field(default_factory=list)
+
+    @property
+    def ok(self):
+        return not self.missing and not self.errors
+
+
+def load_config(env=None):
+    env = os.environ if env is None else env
+    cfg = Config(
+        rpc_url=env.get("RPC_URL", ""),
+        escrow_contract=env.get("ESCROW_CONTRACT", ""),
+        recipient=env.get("RECIPIENT", ""),
+        dry_run=_truthy(env.get("DRY_RUN"), default=True),
+        acknowledge_mainnet=_truthy(env.get("I_ACKNOWLEDGE_MAINNET")),
+        release_all_balance=_truthy(env.get("RELEASE_ALL_BALANCE")),
+    )
+    cfg.missing = [name for name in REQUIRED if not env.get(name)]
+    for name, attr in (("CHAIN_ID", "chain_id"), ("GAS_LIMIT", "gas_limit"),
+                       ("GAS_PRICE_GWEI", "gas_price_gwei")):
+        raw = env.get(name)
+        if raw:
+            try:
+                setattr(cfg, attr, int(raw))
+            except ValueError:
+                cfg.errors.append(f"{name} must be an integer")
+    raw_amount = env.get("RELEASE_AMOUNT_WEI")
+    if raw_amount:
         try:
-            requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                          data={"chat_id": TELEGRAM_CHAT, "text": msg, "disable_web_page_preview": True}, timeout=10)
-        except: pass
+            cfg.release_amount_wei = int(raw_amount)
+            if cfg.release_amount_wei <= 0:
+                cfg.errors.append("RELEASE_AMOUNT_WEI must be > 0")
+        except ValueError:
+            cfg.errors.append("RELEASE_AMOUNT_WEI must be an integer (wei)")
+    for name, value in (("ESCROW_CONTRACT", cfg.escrow_contract),
+                        ("RECIPIENT", cfg.recipient)):
+        if value and not _ADDRESS_RE.match(value):
+            cfg.errors.append(f"{name} is not a 0x-prefixed 20-byte address")
+    if cfg.release_amount_wei is None and not cfg.release_all_balance:
+        cfg.errors.append("release amount not explicit: set "
+                          "RELEASE_AMOUNT_WEI or RELEASE_ALL_BALANCE=true")
+    if not cfg.dry_run and cfg.chain_id == 1 and not cfg.acknowledge_mainnet:
+        cfg.errors.append("mainnet broadcast blocked: set "
+                          "I_ACKNOWLEDGE_MAINNET=true")
+    return cfg
 
-# ─── Resilient broadcast ───────────────────────────────────────
-@retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=2, max=60))
-def send_tx(w3, signed):
-    tx_hash = w3.eth.send_raw_transaction(signed.rawTransaction)
-    return w3.eth.wait_for_transaction_receipt(tx_hash, timeout=300)
 
-# ─── Main ─────────────────────────────────────────────────────
-def main():
-    missing = [v for v in ["RPC_URL","PRIVATE_KEY","ESCROW_CONTRACT","RECIPIENT"] if not os.getenv(v)]
-    if missing:
-        print("Missing required env vars:", missing); sys.exit(1)
+def resolve_amount(cfg, balance_wei):
+    """Explicit amount, bounded by the actual contract balance."""
+    amount = balance_wei if cfg.release_all_balance else cfg.release_amount_wei
+    if amount is None or amount <= 0:
+        raise ValueError("release amount must be > 0 wei")
+    if amount > balance_wei:
+        raise ValueError(f"release amount {amount} wei exceeds contract "
+                         f"balance {balance_wei} wei")
+    return amount
 
-    if CHAIN_ID == 1 and not I_ACKNOWLEDGE_MAINNET:
-        print("MAINNET blocked — set I_ACKNOWLEDGE_MAINNET=true")
-        notify("Escrow signer blocked by mainnet guard")
-        sys.exit(1)
 
-    w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout": 60}))
+def notify(env, msg):
+    """Best-effort Slack/Telegram alert; failures are reported, not hidden."""
+    import requests  # lazy: --check / tests need no network stack
+    sent = []
+    webhook = env.get("SLACK_WEBHOOK_URL")
+    if webhook:
+        try:
+            requests.post(webhook, json={"text": msg}, timeout=10)
+            sent.append("slack")
+        except Exception as exc:  # noqa: BLE001
+            print(f"notify slack failed: {type(exc).__name__}", file=sys.stderr)
+    token, chat = env.get("TELEGRAM_BOT_TOKEN"), env.get("TELEGRAM_CHAT_ID")
+    if token and chat:
+        try:
+            requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          data={"chat_id": chat, "text": msg,
+                                "disable_web_page_preview": True}, timeout=10)
+            sent.append("telegram")
+        except Exception as exc:  # noqa: BLE001
+            print(f"notify telegram failed: {type(exc).__name__}",
+                  file=sys.stderr)
+    return sent
+
+
+def main(argv=None, env=None):
+    env = os.environ if env is None else env
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true",
+                        help="validate config only (no key use, no network)")
+    args = parser.parse_args(argv)
+    cfg = load_config(env)
+    if args.check:
+        print(f"dry_run={cfg.dry_run} chain_id={cfg.chain_id} "
+              f"release_all_balance={cfg.release_all_balance} "
+              f"release_amount_wei={cfg.release_amount_wei}")
+        if cfg.missing:
+            print("missing env names:", ", ".join(cfg.missing))
+        for err in cfg.errors:
+            print("config error:", err)
+        print("CHECK OK" if cfg.ok else "CHECK FAILED")
+        return 0 if cfg.ok else 1
+    if not cfg.ok:
+        if cfg.missing:
+            print("Missing required env vars:", cfg.missing)
+        for err in cfg.errors:
+            print("config error:", err)
+        return 1
+    from web3 import Web3  # lazy: config/tests run without web3
+    w3 = Web3(Web3.HTTPProvider(cfg.rpc_url, request_kwargs={"timeout": 60}))
     if not w3.is_connected():
-        notify("Failed to connect to RPC")
-        sys.exit(1)
-
-    pk = PRIVATE_KEY if PRIVATE_KEY.startswith("0x") else "0x" + PRIVATE_KEY
-    account = Account.from_key(pk)
-    contract = w3.eth.contract(address=Web3.to_checksum_address(ESCROW_CONTRACT), abi=ABI)
-
-    amount_wei = w3.eth.get_balance(ESCROW_CONTRACT)
-    amount_eth = w3.from_wei(amount_wei, "ether")
-    print(f"Releasing {amount_eth} ETH → {RECIPIENT}")
-
-    if DRY_RUN:
-        notify(f"DRY RUN: Would release {amount_eth} ETH from {ESCROW_CONTRACT}")
+        notify(env, "Escrow signer: failed to connect to RPC")
+        print("Failed to connect to RPC")
+        return 1
+    rpc_chain_id = w3.eth.chain_id
+    if rpc_chain_id != cfg.chain_id:
+        print(f"CHAIN ID MISMATCH: RPC reports {rpc_chain_id}, "
+              f"CHAIN_ID={cfg.chain_id}; nothing sent")
+        notify(env, "Escrow signer blocked: chain id mismatch")
+        return 1
+    contract_addr = Web3.to_checksum_address(cfg.escrow_contract)
+    recipient = Web3.to_checksum_address(cfg.recipient)
+    balance = w3.eth.get_balance(contract_addr)
+    try:
+        amount = resolve_amount(cfg, balance)
+    except ValueError as exc:
+        print(str(exc))
+        return 1
+    print(f"Release plan: {amount} wei ({w3.from_wei(amount, 'ether')} ETH) "
+          f"from {contract_addr} to {recipient} on chain {cfg.chain_id}")
+    if cfg.dry_run:
+        notify(env, f"DRY RUN: would release {amount} wei to {recipient}")
         print("DRY RUN — no transaction sent")
-        return
-
-    tx = contract.functions.releaseFunds(Web3.to_checksum_address(RECIPIENT), amount_wei).build_transaction({
-        "chainId": CHAIN_ID,
+        return 0
+    from eth_account import Account
+    from tenacity import retry, stop_after_attempt, wait_exponential
+    pk = env["PRIVATE_KEY"]
+    pk = pk if pk.startswith("0x") else "0x" + pk
+    account = Account.from_key(pk)
+    contract = w3.eth.contract(address=contract_addr, abi=ABI)
+    tx = contract.functions.releaseFunds(recipient, amount).build_transaction({
+        "chainId": cfg.chain_id,
         "nonce": w3.eth.get_transaction_count(account.address),
-        "gas": GAS_LIMIT,
-        "gasPrice": w3.to_wei(GAS_PRICE_GWEI, "gwei"),
+        "gas": cfg.gas_limit,
+        "gasPrice": w3.to_wei(cfg.gas_price_gwei, "gwei"),
     })
-
     signed = w3.eth.account.sign_transaction(tx, pk)
-    receipt = send_tx(w3, signed)
+    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
 
-    explorer = "" if CHAIN_ID != 1 else ""
-    url = f"https://{explorer}etherscan.io/tx/{receipt.transactionHash.hex()}"
+    @retry(stop=stop_after_attempt(5),
+           wait=wait_exponential(multiplier=2, max=60))
+    def send():
+        tx_hash = w3.eth.send_raw_transaction(raw)
+        return w3.eth.wait_for_transaction_receipt(tx_hash, timeout=300)
 
+    receipt = send()
+    tx_hash = receipt.transactionHash.hex()
+    url = (f"https://etherscan.io/tx/{tx_hash}" if cfg.chain_id == 1
+           else f"tx {tx_hash} (chain {cfg.chain_id})")
     if receipt.status == 1:
-        notify(f"ESCROW RELEASED\n{amount_eth} ETH → {RECIPIENT}\n{url}")
+        notify(env, f"ESCROW RELEASED\n{amount} wei -> {recipient}\n{url}")
         print("SUCCESS")
     else:
-        notify(f"ESCROW RELEASE REVERTED\n{url}")
+        notify(env, f"ESCROW RELEASE REVERTED\n{url}")
         print("REVERTED")
     print(url)
+    return 0 if receipt.status == 1 else 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
