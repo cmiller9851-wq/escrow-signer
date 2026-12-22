@@ -26,10 +26,44 @@ _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 REQUIRED = ("RPC_URL", "PRIVATE_KEY", "ESCROW_CONTRACT", "RECIPIENT")
 
 
-def _truthy(value, default=False):
+_NO_DEFAULT = object()
+_TRUTHY = ("1", "true", "yes")
+_FALSY = ("0", "false", "no")
+
+
+def parse_bool(value, default=_NO_DEFAULT):
+    """Strict Boolean parsing, fail-closed.
+
+    Only 1/true/yes and 0/false/no (case-insensitive) are accepted.
+    A typo (e.g. DRY_RUN=flase), empty string, numeric 1/0, or any
+    other value raises ValueError instead of silently becoming False
+    and disabling a safeguard. The offending value is never echoed.
+    A missing value (None) returns ``default`` if one was supplied,
+    otherwise it raises.
+    """
+    if isinstance(value, bool):
+        return value
     if value is None:
+        if default is _NO_DEFAULT:
+            raise ValueError("Invalid Boolean environment value")
         return default
-    return value.strip().lower() in ("1", "true", "yes")
+    if not isinstance(value, str):
+        raise ValueError("Invalid Boolean environment value")
+    normalized = value.strip().lower()
+    if normalized in _TRUTHY:
+        return True
+    if normalized in _FALSY:
+        return False
+    raise ValueError("Invalid Boolean environment value")
+
+
+def _flag(env, name, default, errors):
+    """Parse one env flag strictly; on error keep the safe default."""
+    try:
+        return parse_bool(env.get(name), default=default)
+    except ValueError:
+        errors.append(f"{name} must be a boolean (1/true/yes/0/false/no)")
+        return default
 
 
 @dataclass
@@ -54,14 +88,18 @@ class Config:
 
 def load_config(env=None):
     env = os.environ if env is None else env
+    flag_errors = []
     cfg = Config(
         rpc_url=env.get("RPC_URL", ""),
         escrow_contract=env.get("ESCROW_CONTRACT", ""),
         recipient=env.get("RECIPIENT", ""),
-        dry_run=_truthy(env.get("DRY_RUN"), default=True),
-        acknowledge_mainnet=_truthy(env.get("I_ACKNOWLEDGE_MAINNET")),
-        release_all_balance=_truthy(env.get("RELEASE_ALL_BALANCE")),
+        dry_run=_flag(env, "DRY_RUN", True, flag_errors),
+        acknowledge_mainnet=_flag(env, "I_ACKNOWLEDGE_MAINNET", False,
+                                  flag_errors),
+        release_all_balance=_flag(env, "RELEASE_ALL_BALANCE", False,
+                                  flag_errors),
     )
+    cfg.errors.extend(flag_errors)
     cfg.missing = [name for name in REQUIRED if not env.get(name)]
     for name, attr in (("CHAIN_ID", "chain_id"), ("GAS_LIMIT", "gas_limit"),
                        ("GAS_PRICE_GWEI", "gas_price_gwei")):
@@ -209,6 +247,15 @@ def main(argv=None, env=None):
         print("REVERTED")
     print(url)
     return 0 if receipt.status == 1 else 1
+
+
+# Fail closed at import: an invalid Boolean env value stops execution
+# before main() or any transaction build. Missing flags use safe defaults
+# (DRY_RUN=True, I_ACKNOWLEDGE_MAINNET=False, RELEASE_ALL_BALANCE=False).
+for _name, _default in (("DRY_RUN", True), ("I_ACKNOWLEDGE_MAINNET", False),
+                        ("RELEASE_ALL_BALANCE", False)):
+    parse_bool(os.environ.get(_name), default=_default)
+del _name, _default
 
 
 if __name__ == "__main__":
